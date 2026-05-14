@@ -188,3 +188,18 @@ CREATE TABLE ride_events (
 CREATE INDEX idx_ride_events_ride_time ON ride_events (ride_id, event_time);
 CREATE INDEX idx_ride_events_type ON ride_events (event_type);
 CREATE INDEX idx_ride_events_payload_gin ON ride_events USING GIN (payload_json);
+
+CREATE TABLE idempotency_keys (
+    id BIGSERIAL PRIMARY KEY,
+    idempotency_key TEXT NOT NULL,
+    operation TEXT NOT NULL,
+    request_hash TEXT NOT NULL,
+    status_code INTEGER NOT NULL,
+    response_json JSONB,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    deleted_at TIMESTAMPTZ
+);
+
+CREATE UNIQUE INDEX uq_idempotency_operation_key_active
+    ON idempotency_keys (operation, idempotency_key)
+    WHERE deleted_at IS NULL;

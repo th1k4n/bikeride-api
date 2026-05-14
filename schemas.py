@@ -102,6 +102,17 @@ class RideEndOut(BaseModel):
     remaining_user_balance_cents: int
 
 
+class RideCostOut(BaseModel):
+    ride_id: UUID
+    duration_minutes: int
+    fare_cents: int
+    currency: str
+    unlock_fee_cents: int
+    grace_period_minutes: int
+    billing_interval_minutes: int
+    daily_cap_cents: int | None
+
+
 def map_ride(record: Mapping[str, Any]) -> RideOut:
     return RideOut(
         id=record["id"],

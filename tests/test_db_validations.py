@@ -1,15 +1,17 @@
 from __future__ import annotations
 
 import os
-from pathlib import Path
 from collections.abc import AsyncGenerator
+from pathlib import Path
+from typing import Any, cast
+from uuid import UUID
 from uuid import uuid4
 
 import asyncpg
 import pytest
 import pytest_asyncio
-from main import end_ride
-from schemas import RideEndIn
+from main import create_user, end_ride, get_ride, get_ride_cost, start_ride
+from schemas import RideEndIn, RideStartIn, UserCreate
 
 
 ROOT_DIR = Path(__file__).resolve().parents[1]
@@ -37,6 +39,48 @@ async def db_conn() -> AsyncGenerator[asyncpg.Connection, None]:
 
     await conn.execute("ALTER TABLE users ALTER COLUMN currency SET DEFAULT 'HKD'")
     await conn.execute("ALTER TABLE rides ALTER COLUMN currency SET DEFAULT 'HKD'")
+    await conn.execute(
+        """
+        ALTER TABLE pricing_plans
+        ADD COLUMN IF NOT EXISTS grace_period_minutes INTEGER NOT NULL DEFAULT 0
+            CHECK (grace_period_minutes >= 0)
+        """
+    )
+    await conn.execute(
+        """
+        ALTER TABLE pricing_plans
+        ADD COLUMN IF NOT EXISTS billing_interval_minutes INTEGER NOT NULL DEFAULT 1
+            CHECK (billing_interval_minutes > 0)
+        """
+    )
+    await conn.execute(
+        """
+        ALTER TABLE pricing_plans
+        ADD COLUMN IF NOT EXISTS daily_cap_cents INTEGER
+            CHECK (daily_cap_cents IS NULL OR daily_cap_cents >= 0)
+        """
+    )
+    await conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS idempotency_keys (
+            id BIGSERIAL PRIMARY KEY,
+            idempotency_key TEXT NOT NULL,
+            operation TEXT NOT NULL,
+            request_hash TEXT NOT NULL,
+            status_code INTEGER NOT NULL,
+            response_json JSONB,
+            created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+            deleted_at TIMESTAMPTZ
+        )
+        """
+    )
+    await conn.execute(
+        """
+        CREATE UNIQUE INDEX IF NOT EXISTS uq_idempotency_operation_key_active
+        ON idempotency_keys (operation, idempotency_key)
+        WHERE deleted_at IS NULL
+        """
+    )
 
     yield conn
     await conn.close()
@@ -258,40 +302,61 @@ class _PoolFromConn:
         return _AcquireConn(self._conn)
 
 
+class _RequestPath:
+    def __init__(self, path: str) -> None:
+        self.path = path
+
+
+class _RequestStub:
+    def __init__(self, path: str) -> None:
+        self.url = _RequestPath(path)
+
+
 async def _create_active_ride(
     db_tx: asyncpg.Connection,
     *,
     user_balance_cents: int,
     started_at_sql_interval: str,
-) -> tuple[str, str]:
-    lock_id = await db_tx.fetchval(
-        """
+) -> tuple[UUID, UUID]:
+    lock_id = cast(
+        UUID,
+        await db_tx.fetchval(
+            """
         INSERT INTO lock_devices (hardware_serial, comms_protocol, status)
         VALUES ($1, 'mqtt', 'online')
         RETURNING id
         """,
-        f"LOCK-BILL-{uuid4()}",
+            f"LOCK-BILL-{uuid4()}",
+        ),
     )
-    bike_id = await db_tx.fetchval(
-        """
+    bike_id = cast(
+        UUID,
+        await db_tx.fetchval(
+            """
         INSERT INTO bikes (bike_code, status, lock_device_id)
         VALUES ($1, 'in_use', $2)
         RETURNING id
         """,
-        f"BIKE-BILL-{uuid4()}",
-        lock_id,
+            f"BIKE-BILL-{uuid4()}",
+            lock_id,
+        ),
     )
-    user_id = await db_tx.fetchval(
-        """
+    user_id = cast(
+        UUID,
+        await db_tx.fetchval(
+            """
         INSERT INTO users (email, full_name, status, stored_money_cents, currency)
         VALUES ($1, 'Billing User', 'active', $2, 'HKD')
         RETURNING id
         """,
-        f"billing-{uuid4()}@example.com",
-        user_balance_cents,
+            f"billing-{uuid4()}@example.com",
+            user_balance_cents,
+        ),
     )
-    plan_id = await db_tx.fetchval(
-        """
+    plan_id = cast(
+        UUID,
+        await db_tx.fetchval(
+            """
         INSERT INTO pricing_plans (
             name,
             unlock_fee_cents,
@@ -307,10 +372,13 @@ async def _create_active_ride(
         VALUES ($1, 500, 20, 10, 15, 5, 2500, 'HKD', now(), TRUE)
         RETURNING id
         """,
-        f"Billing-Plan-{uuid4()}",
+            f"Billing-Plan-{uuid4()}",
+        ),
     )
-    ride_id = await db_tx.fetchval(
-        f"""
+    ride_id = cast(
+        UUID,
+        await db_tx.fetchval(
+            f"""
         INSERT INTO rides (
             user_id,
             bike_id,
@@ -322,9 +390,10 @@ async def _create_active_ride(
         VALUES ($1, $2, 'active', $3, now() - interval '{started_at_sql_interval}', 'HKD')
         RETURNING id
         """,
-        user_id,
-        bike_id,
-        plan_id,
+            user_id,
+            bike_id,
+            plan_id,
+        ),
     )
     return ride_id, user_id
 
@@ -339,7 +408,13 @@ async def test_end_ride_api_persists_grace_period_billing(
         started_at_sql_interval="10 minutes",
     )
 
-    result = await end_ride(ride_id, RideEndIn(), _PoolFromConn(db_tx))
+    result = await end_ride(
+        ride_id,
+        RideEndIn(),
+        cast(Any, _RequestStub(f"/rides/{ride_id}/end")),
+        None,
+        cast(Any, _PoolFromConn(db_tx)),
+    )
 
     assert result.ride.total_cents == 500
     assert result.charged_cents == 500
@@ -349,6 +424,7 @@ async def test_end_ride_api_persists_grace_period_billing(
     row = await db_tx.fetchrow(
         "SELECT status, total_cents, ended_at FROM rides WHERE id = $1", ride_id
     )
+    assert row is not None
     assert row["status"] == "completed"
     assert row["total_cents"] == 500
     assert row["ended_at"] is not None
@@ -369,7 +445,13 @@ async def test_end_ride_api_records_uncollected_when_balance_is_low(
         started_at_sql_interval="19 minutes",
     )
 
-    result = await end_ride(ride_id, RideEndIn(), _PoolFromConn(db_tx))
+    result = await end_ride(
+        ride_id,
+        RideEndIn(),
+        cast(Any, _RequestStub(f"/rides/{ride_id}/end")),
+        None,
+        cast(Any, _PoolFromConn(db_tx)),
+    )
 
     assert result.ride.total_cents == 600
     assert result.charged_cents == 550
@@ -393,6 +475,7 @@ async def test_end_ride_api_records_uncollected_when_balance_is_low(
         """,
         ride_id,
     )
+    assert event_row is not None
     assert event_row["charged_cents"] == 550
     assert event_row["uncollected_cents"] == 50
 
@@ -407,9 +490,127 @@ async def test_end_ride_api_applies_daily_cap_in_db_totals(
         started_at_sql_interval="10 hours",
     )
 
-    result = await end_ride(ride_id, RideEndIn(), _PoolFromConn(db_tx))
+    result = await end_ride(
+        ride_id,
+        RideEndIn(),
+        cast(Any, _RequestStub(f"/rides/{ride_id}/end")),
+        None,
+        cast(Any, _PoolFromConn(db_tx)),
+    )
 
     assert result.ride.subtotal_cents == 2500
     assert result.ride.total_cents == 2500
     assert result.charged_cents == 2500
     assert result.uncollected_cents == 0
+
+
+@pytest.mark.asyncio
+async def test_get_ride_returns_details(db_tx: asyncpg.Connection) -> None:
+    ride_id, _ = await _create_active_ride(
+        db_tx,
+        user_balance_cents=5000,
+        started_at_sql_interval="5 minutes",
+    )
+
+    ride = await get_ride(ride_id, cast(Any, _PoolFromConn(db_tx)))
+    assert ride.id == ride_id
+    assert ride.status == "active"
+    assert ride.currency == "HKD"
+
+
+@pytest.mark.asyncio
+async def test_get_ride_cost_returns_computed_fare(db_tx: asyncpg.Connection) -> None:
+    ride_id, _ = await _create_active_ride(
+        db_tx,
+        user_balance_cents=5000,
+        started_at_sql_interval="19 minutes",
+    )
+
+    cost = await get_ride_cost(ride_id, cast(Any, _PoolFromConn(db_tx)))
+    assert cost.ride_id == ride_id
+    assert cost.currency == "HKD"
+    assert cost.fare_cents == 600
+
+
+@pytest.mark.asyncio
+async def test_idempotent_create_user_returns_same_record(
+    db_tx: asyncpg.Connection,
+) -> None:
+    payload = UserCreate(
+        email=f"idem-{uuid4()}@example.com",
+        full_name="Idempotent Test",
+        stored_money_cents=100,
+    )
+    request = cast(Any, _RequestStub("/users"))
+    pool = cast(Any, _PoolFromConn(db_tx))
+    idem_key = f"idem-user-{uuid4()}"
+
+    first = await create_user(payload, request, idem_key, pool)
+    second = await create_user(payload, request, idem_key, pool)
+
+    assert first.id == second.id
+    count = await db_tx.fetchval(
+        "SELECT count(*) FROM users WHERE email = $1", payload.email
+    )
+    assert count == 1
+
+
+@pytest.mark.asyncio
+async def test_idempotent_start_ride_returns_same_record(
+    db_tx: asyncpg.Connection,
+) -> None:
+    user = await create_user(
+        UserCreate(email=f"sr-{uuid4()}@example.com", full_name="Start Rider"),
+        cast(Any, _RequestStub("/users")),
+        f"user-create-{uuid4()}",
+        cast(Any, _PoolFromConn(db_tx)),
+    )
+    lock_id = await db_tx.fetchval(
+        """
+        INSERT INTO lock_devices (hardware_serial, comms_protocol, status)
+        VALUES ($1, 'mqtt', 'online') RETURNING id
+        """,
+        f"LOCK-SR-{uuid4()}",
+    )
+    bike_id = await db_tx.fetchval(
+        """
+        INSERT INTO bikes (bike_code, status, lock_device_id)
+        VALUES ($1, 'available', $2) RETURNING id
+        """,
+        f"BIKE-SR-{uuid4()}",
+        lock_id,
+    )
+    plan_id = await db_tx.fetchval(
+        """
+        INSERT INTO pricing_plans (
+            name,
+            unlock_fee_cents,
+            per_minute_cents,
+            paused_per_minute_cents,
+            grace_period_minutes,
+            billing_interval_minutes,
+            daily_cap_cents,
+            currency,
+            effective_from,
+            is_active
+        )
+        VALUES ($1, 500, 20, 10, 15, 5, 2500, 'HKD', now(), TRUE)
+        RETURNING id
+        """,
+        f"SR-Plan-{uuid4()}",
+    )
+
+    payload = RideStartIn(
+        user_id=cast(UUID, user.id),
+        bike_id=cast(UUID, bike_id),
+        pricing_plan_id=cast(UUID, plan_id),
+        start_latitude=22.30,
+        start_longitude=114.17,
+    )
+    request = cast(Any, _RequestStub("/rides/start"))
+    pool = cast(Any, _PoolFromConn(db_tx))
+    idem_key = f"idem-ride-start-{uuid4()}"
+
+    first = await start_ride(payload, request, idem_key, pool)
+    second = await start_ride(payload, request, idem_key, pool)
+    assert first.id == second.id
