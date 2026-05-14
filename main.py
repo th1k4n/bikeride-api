@@ -50,6 +50,30 @@ def is_hong_kong_coordinate(latitude: float, longitude: float) -> bool:
     )
 
 
+def calculate_ride_fare_cents(
+    *,
+    duration_minutes: int,
+    unlock_fee_cents: int,
+    per_minute_cents: int,
+    grace_period_minutes: int,
+    billing_interval_minutes: int,
+    daily_cap_cents: int | None,
+) -> int:
+    billable_minutes = max(0, duration_minutes - grace_period_minutes)
+    billed_intervals = (
+        0
+        if billable_minutes == 0
+        else (billable_minutes + billing_interval_minutes - 1)
+        // billing_interval_minutes
+    )
+    interval_charge_cents = per_minute_cents * billing_interval_minutes
+    usage_charge_cents = billed_intervals * interval_charge_cents
+    fare_cents = unlock_fee_cents + usage_charge_cents
+    if daily_cap_cents is not None:
+        fare_cents = min(fare_cents, daily_cap_cents)
+    return fare_cents
+
+
 @app.get("/health")
 async def health(pool: asyncpg.Pool = Depends(get_pool)) -> dict[str, str]:
     async with pool.acquire() as conn:
@@ -214,14 +238,26 @@ async def start_ride(
             if not bike or bike["status"] != "available":
                 raise HTTPException(status_code=409, detail="bike unavailable")
 
-            plan = await conn.fetchrow(
-                """
-                SELECT id
-                FROM pricing_plans
-                WHERE id = $1 AND is_active = TRUE AND deleted_at IS NULL
-                """,
-                payload.pricing_plan_id,
-            )
+            if payload.pricing_plan_id is not None:
+                plan = await conn.fetchrow(
+                    """
+                    SELECT id
+                    FROM pricing_plans
+                    WHERE id = $1 AND is_active = TRUE AND deleted_at IS NULL
+                    """,
+                    payload.pricing_plan_id,
+                )
+            else:
+                plan = await conn.fetchrow(
+                    """
+                    SELECT id
+                    FROM pricing_plans
+                    WHERE is_active = TRUE AND deleted_at IS NULL
+                    ORDER BY created_at ASC
+                    LIMIT 1
+                    """
+                )
+
             if not plan:
                 raise HTTPException(status_code=404, detail="pricing plan not found")
 
@@ -279,7 +315,7 @@ async def start_ride(
                 payload.bike_id,
                 payload.start_latitude,
                 payload.start_longitude,
-                payload.pricing_plan_id,
+                plan["id"],
             )
 
             await conn.execute(
@@ -323,7 +359,13 @@ async def end_ride(
 
             plan = await conn.fetchrow(
                 """
-                SELECT unlock_fee_cents, per_minute_cents, currency
+                SELECT
+                    unlock_fee_cents,
+                    per_minute_cents,
+                    grace_period_minutes,
+                    billing_interval_minutes,
+                    daily_cap_cents,
+                    currency
                 FROM pricing_plans
                 WHERE id = $1 AND deleted_at IS NULL
                 """,
@@ -350,8 +392,13 @@ async def end_ride(
                 """,
                 ride["started_at"],
             )
-            fare = plan["unlock_fee_cents"] + (
-                plan["per_minute_cents"] * duration_minutes
+            fare = calculate_ride_fare_cents(
+                duration_minutes=duration_minutes,
+                unlock_fee_cents=plan["unlock_fee_cents"],
+                per_minute_cents=plan["per_minute_cents"],
+                grace_period_minutes=plan["grace_period_minutes"],
+                billing_interval_minutes=plan["billing_interval_minutes"],
+                daily_cap_cents=plan["daily_cap_cents"],
             )
             charged = min(user["stored_money_cents"], fare)
             uncollected = fare - charged
@@ -417,7 +464,7 @@ async def end_ride(
                 VALUES (
                     $1,
                     'ride_ended',
-                    jsonb_build_object('charged_cents', $2, 'uncollected_cents', $3)
+                    jsonb_build_object('charged_cents', $2::int, 'uncollected_cents', $3::int)
                 )
                 """,
                 ride_id,

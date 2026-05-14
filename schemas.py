@@ -50,7 +50,7 @@ class BikeOut(BaseModel):
 class RideStartIn(BaseModel):
     user_id: UUID
     bike_id: UUID
-    pricing_plan_id: UUID
+    pricing_plan_id: UUID | None = None
     start_latitude: float | None = Field(default=None, ge=-90, le=90)
     start_longitude: float | None = Field(default=None, ge=-180, le=180)
 

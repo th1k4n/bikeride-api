@@ -39,7 +39,18 @@ VALUES
     ('bob@example.com', '+85261230002', 'Bob Commuter', 'active', 1200, 'HKD')
 ON CONFLICT DO NOTHING;
 
-INSERT INTO pricing_plans (name, unlock_fee_cents, per_minute_cents, paused_per_minute_cents, currency, effective_from, is_active)
+INSERT INTO pricing_plans (
+    name,
+    unlock_fee_cents,
+    per_minute_cents,
+    paused_per_minute_cents,
+    grace_period_minutes,
+    billing_interval_minutes,
+    daily_cap_cents,
+    currency,
+    effective_from,
+    is_active
+)
 VALUES
-    ('Standard Plan', 100, 20, 10, 'HKD', now() - interval '1 day', TRUE)
+    ('Hong Kong Standard Plan', 500, 20, 20, 15, 5, 2500, 'HKD', now() - interval '1 day', TRUE)
 ON CONFLICT DO NOTHING;
