@@ -2,6 +2,9 @@
 
 Async bike ride API service using FastAPI + Uvicorn, PostgreSQL, and Docker-separated services.
 
+> [!TIP]
+> The AI Usage Reflection and Optional System Design are stored at [Reflection_Design.md](Reflection_Design.md)
+
 ## Services
 
 - `api-service`: Python API (`uv run uvicorn main:app`)
