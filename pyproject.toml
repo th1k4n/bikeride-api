@@ -1,0 +1,16 @@
+[project]
+name = "bikerent"
+version = "0.1.0"
+description = "Async bike rental API service"
+readme = "README.md"
+requires-python = ">=3.13"
+dependencies = [
+    "asyncpg>=0.30.0",
+    "email-validator>=2.2.0",
+    "fastapi>=0.116.0",
+    "pydantic-settings>=2.10.1",
+    "pytest>=8.4.1",
+    "pytest-asyncio>=1.1.0",
+    "sqlalchemy>=2.0.41",
+    "uvicorn>=0.35.0",
+]

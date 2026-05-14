@@ -1,0 +1,36 @@
+services:
+  db-service:
+    image: postgres:17
+    container_name: bikerent-db
+    environment:
+    env_file:
+      - .env
+    ports:
+      - "5432:5432"
+    volumes:
+      - bikerent_pgdata:/var/lib/postgresql/data
+      - ./db/01_schema.sql:/docker-entrypoint-initdb.d/01_schema.sql:ro
+      - ./db/02_seed.sql:/docker-entrypoint-initdb.d/02_seed.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U \"$POSTGRES_USER\" -d \"$POSTGRES_DB\""]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  api-service:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: bikerent-api
+    environment:
+      DATABASE_URL: postgresql://bikerent:bikerent@db-service:5432/bikerent
+      APP_HOST: 0.0.0.0
+      APP_PORT: 8000
+    ports:
+      - "8000:8000"
+    depends_on:
+      db-service:
+        condition: service_healthy
+
+volumes:
+  bikerent_pgdata:
