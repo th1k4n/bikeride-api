@@ -1,4 +1,4 @@
-# BikeRent API
+# BikeRent API (Take-Home Technical Test)
 
 Async bike ride API service using FastAPI + Uvicorn, PostgreSQL, and Docker-separated services.
 
