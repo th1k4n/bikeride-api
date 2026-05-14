@@ -2,7 +2,6 @@ services:
   db-service:
     image: postgres:17
     container_name: bikerent-db
-    environment:
     env_file:
       - .env
     ports:
@@ -22,12 +21,12 @@ services:
       context: .
       dockerfile: Dockerfile
     container_name: bikerent-api
+    env_file:
+      - .env
     environment:
-      DATABASE_URL: postgresql://bikerent:bikerent@db-service:5432/bikerent
-      APP_HOST: 0.0.0.0
-      APP_PORT: 8000
+      DATABASE_URL: postgresql://${POSTGRES_USER}:${POSTGRES_PASSWORD}@db-service:5432/${POSTGRES_DB}
     ports:
-      - "8000:8000"
+      - "${APP_PORT:-8000}:${APP_PORT:-8000}"
     depends_on:
       db-service:
         condition: service_healthy
